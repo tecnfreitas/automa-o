@@ -1,0 +1,581 @@
+#requires -Version 5.1
+<#
+.SYNOPSIS
+    BW Windows Performance Toolkit - V1.3
+.DESCRIPTION
+    Diagnostico local, ajustes gaming e manutencao leve para produtividade em Windows 10/11.
+    Executar no Windows PowerShell 5.1 normal, dentro da sessao do utilizador.
+.NOTES
+    Apply/Restore/Work/RestoreWork alteram apenas HKCU do utilizador atual.
+    Nao executar Apply/Restore como SYSTEM.
+    Nao altera drivers, BIOS, overclock, servicos ou definicoes globais da GPU.
+    Nao garante aumento de FPS; recolhe diagnosticos e aplica apenas ajustes limitados.
+#>
+
+[CmdletBinding()]
+param(
+    [ValidateSet('Menu','Audit','Apply','Restore','Work','RestoreWork')]
+    [string]$Mode = 'Menu',
+    [switch]$NoPause
+)
+
+$ErrorActionPreference = 'Stop'
+$TimeStamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+$Identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$UserSid = $Identity.User.Value
+$IsSystem = ($UserSid -eq 'S-1-5-18')
+$SafeSid = $UserSid -replace '[^A-Za-z0-9_-]', '_'
+
+# Guardar os dados no perfil do utilizador, sem exigir permissao de administrador.
+$BaseDir = Join-Path $env:LOCALAPPDATA 'BWPerformanceToolkit'
+$LogDir = Join-Path $BaseDir 'Logs'
+$BackupDir = Join-Path $BaseDir 'Backups'
+$LogFile = Join-Path $LogDir ("BWPerformance_{0}.log" -f $TimeStamp)
+$ReportFile = Join-Path $LogDir ("BWPerformance_Report_{0}.txt" -f $TimeStamp)
+$BackupFile = Join-Path $BackupDir ("GamingSettings_{0}.json" -f $SafeSid)
+$WorkBackupFile = Join-Path $BackupDir ("WorkSettings_{0}.json" -f $SafeSid)
+
+foreach ($Directory in @($BaseDir, $LogDir, $BackupDir)) {
+    if (-not (Test-Path -LiteralPath $Directory)) {
+        New-Item -Path $Directory -ItemType Directory -Force | Out-Null
+    }
+}
+
+function Write-Log {
+    param(
+        [Parameter(Mandatory=$true)][string]$Message,
+        [ValidateSet('INFO','WARN','ERROR','SUCCESS')][string]$Level = 'INFO'
+    )
+    $Line = '{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
+    Add-Content -LiteralPath $LogFile -Value $Line -Encoding UTF8
+    $Color = 'Gray'
+    if ($Level -eq 'SUCCESS') { $Color = 'Green' }
+    elseif ($Level -eq 'WARN') { $Color = 'Yellow' }
+    elseif ($Level -eq 'ERROR') { $Color = 'Red' }
+    Write-Host $Line -ForegroundColor $Color
+}
+
+function Show-Header {
+    Clear-Host
+    Write-Host ''
+    Write-Host '============================================================' -ForegroundColor DarkCyan
+    Write-Host '           BW WINDOWS PERFORMANCE TOOLKIT V1.2' -ForegroundColor Cyan
+    Write-Host '           Windows 10/11 | PowerShell 5.1' -ForegroundColor Gray
+    Write-Host '============================================================' -ForegroundColor DarkCyan
+    Write-Host ''
+}
+
+function Wait-ForUser {
+    if (-not $NoPause) {
+        [void](Read-Host 'Pressione ENTER para continuar')
+    }
+}
+
+function Get-RegSnapshot {
+    param([string]$Path, [string]$Name)
+
+    $Exists = $false
+    $Value = $null
+    $Kind = $null
+
+    if (Test-Path -LiteralPath $Path) {
+        try {
+            $Key = Get-Item -LiteralPath $Path -ErrorAction Stop
+            if ($Key.GetValueNames() -contains $Name) {
+                $Exists = $true
+                $Value = $Key.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                $Kind = $Key.GetValueKind($Name).ToString()
+            }
+        }
+        catch {
+            Write-Log ("Nao foi possivel ler {0}\{1}: {2}" -f $Path, $Name, $_.Exception.Message) 'WARN'
+        }
+    }
+
+    return [pscustomobject]@{
+        Path = $Path
+        Name = $Name
+        Exists = $Exists
+        Value = $Value
+        Kind = $Kind
+    }
+}
+
+function Set-Dword {
+    param([string]$Path, [string]$Name, [int]$Value)
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        New-Item -Path $Path -Force | Out-Null
+    }
+    New-ItemProperty -LiteralPath $Path -Name $Name -PropertyType DWord -Value $Value -Force | Out-Null
+}
+
+function Restore-RegSnapshot {
+    param($Item)
+
+    if ($Item.Exists) {
+        if (-not (Test-Path -LiteralPath $Item.Path)) {
+            New-Item -Path $Item.Path -Force | Out-Null
+        }
+
+        $Kind = [Microsoft.Win32.RegistryValueKind]([Enum]::Parse([Microsoft.Win32.RegistryValueKind], [string]$Item.Kind))
+        $Value = $Item.Value
+
+        if ($Kind -eq [Microsoft.Win32.RegistryValueKind]::DWord) { $Value = [int]$Item.Value }
+        elseif ($Kind -eq [Microsoft.Win32.RegistryValueKind]::QWord) { $Value = [long]$Item.Value }
+        elseif ($Kind -eq [Microsoft.Win32.RegistryValueKind]::MultiString) { $Value = [string[]]@($Item.Value) }
+        elseif ($Kind -eq [Microsoft.Win32.RegistryValueKind]::Binary) { $Value = [byte[]]@($Item.Value) }
+        else { $Value = [string]$Item.Value }
+
+        $Key = Get-Item -LiteralPath $Item.Path
+        $Key.SetValue($Item.Name, $Value, $Kind)
+    }
+    elseif (Test-Path -LiteralPath $Item.Path) {
+        Remove-ItemProperty -LiteralPath $Item.Path -Name $Item.Name -ErrorAction SilentlyContinue
+    }
+}
+
+function Add-ReportSection {
+    param([string]$Title, $Data)
+
+    Add-Content -LiteralPath $ReportFile -Value "`r`n===== $Title =====" -Encoding UTF8
+    if ($null -eq $Data -or @($Data).Count -eq 0) {
+        Add-Content -LiteralPath $ReportFile -Value 'Sem dados.' -Encoding UTF8
+    }
+    else {
+        $Formatted = $Data | Format-List | Out-String -Width 220
+        Add-Content -LiteralPath $ReportFile -Value $Formatted -Encoding UTF8
+    }
+}
+
+function Invoke-Audit {
+    Show-Header
+    Write-Host 'A executar diagnostico do equipamento...' -ForegroundColor Cyan
+    Write-Log 'Inicio do diagnostico.'
+
+    try {
+        $OS = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+        $Computer = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
+        $CPU = Get-CimInstance -ClassName Win32_Processor -ErrorAction Stop | Select-Object -First 1
+
+        $GPU = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction SilentlyContinue |
+            Select-Object Name, DriverVersion, VideoModeDescription,
+                @{Name='AdapterRAM_GB';Expression={ if ($_.AdapterRAM) { [math]::Round($_.AdapterRAM / 1GB, 2) } else { $null } }})
+
+        $Disks = @(Get-CimInstance -ClassName Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction SilentlyContinue |
+            Select-Object DeviceID, VolumeName,
+                @{Name='Size_GB';Expression={ if ($_.Size) { [math]::Round($_.Size / 1GB, 1) } else { 0 } }},
+                @{Name='Free_GB';Expression={ if ($_.FreeSpace) { [math]::Round($_.FreeSpace / 1GB, 1) } else { 0 } }},
+                @{Name='Free_Percent';Expression={ if ($_.Size) { [math]::Round(100 * $_.FreeSpace / $_.Size, 1) } else { 0 } }})
+
+        $TopProcesses = @(Get-Process -ErrorAction SilentlyContinue |
+            Sort-Object WorkingSet64 -Descending |
+            Select-Object -First 10 ProcessName, Id,
+                @{Name='RAM_MB';Expression={ [math]::Round($_.WorkingSet64 / 1MB, 1) }},
+                @{Name='CPU_s';Expression={ if ($null -ne $_.CPU) { [math]::Round($_.CPU, 1) } else { 0 } }})
+
+        $Startup = @()
+        $RunPaths = @(
+            'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run',
+            'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+        )
+        foreach ($RunPath in $RunPaths) {
+            if (Test-Path -LiteralPath $RunPath) {
+                $Properties = Get-ItemProperty -LiteralPath $RunPath
+                foreach ($Property in $Properties.PSObject.Properties) {
+                    if ($Property.Name -notmatch '^PS') {
+                        $Startup += [pscustomobject]@{
+                            Scope = $RunPath
+                            Name = $Property.Name
+                            Command = [string]$Property.Value
+                        }
+                    }
+                }
+            }
+        }
+
+        $WHEA = @()
+        try {
+            $WHEA = @(Get-WinEvent -FilterHashtable @{
+                LogName = 'System'
+                ProviderName = 'Microsoft-Windows-WHEA-Logger'
+                StartTime = (Get-Date).AddDays(-7)
+            } -MaxEvents 20 -ErrorAction Stop |
+                Select-Object TimeCreated, Id, LevelDisplayName, Message)
+        }
+        catch {
+            Write-Log 'Nao foi possivel consultar eventos WHEA ou nao existem eventos.' 'WARN'
+        }
+
+        $PhysicalDisks = @()
+        if (Get-Command Get-PhysicalDisk -ErrorAction SilentlyContinue) {
+            try {
+                $PhysicalDisks = @(Get-PhysicalDisk -ErrorAction Stop |
+                    Select-Object FriendlyName, MediaType, HealthStatus, OperationalStatus, Size)
+            }
+            catch {
+                Write-Log ("Falha na consulta de discos fisicos: {0}" -f $_.Exception.Message) 'WARN'
+            }
+        }
+
+        $PowerPlan = (powercfg.exe /getactivescheme 2>&1 | Out-String).Trim()
+        $Summary = [pscustomobject]@{
+            ComputerName = $env:COMPUTERNAME
+            User = $Identity.Name
+            Windows = $OS.Caption
+            Version = $OS.Version
+            Build = $OS.BuildNumber
+            LastBoot = $OS.LastBootUpTime
+            Manufacturer = $Computer.Manufacturer
+            Model = $Computer.Model
+            CPU = $CPU.Name
+            CPU_Cores = $CPU.NumberOfCores
+            CPU_LogicalProcessors = $CPU.NumberOfLogicalProcessors
+            RAM_Total_GB = [math]::Round($Computer.TotalPhysicalMemory / 1GB, 2)
+            RAM_Free_GB = [math]::Round($OS.FreePhysicalMemory / 1MB, 2)
+            ActivePowerPlan = $PowerPlan
+        }
+
+        Set-Content -LiteralPath $ReportFile -Value 'BW WINDOWS PERFORMANCE TOOLKIT - RELATORIO' -Encoding UTF8
+        Add-Content -LiteralPath $ReportFile -Value ("Data: {0}" -f (Get-Date)) -Encoding UTF8
+        Add-ReportSection 'SISTEMA' $Summary
+        Add-ReportSection 'GPU E DRIVERS' $GPU
+        Add-ReportSection 'UNIDADES LOGICAS' $Disks
+        Add-ReportSection 'TOP 10 PROCESSOS POR MEMORIA' $TopProcesses
+        Add-ReportSection 'ARRANQUE AUTOMATICO - RUN KEYS' $Startup
+        Add-ReportSection 'EVENTOS WHEA - ULTIMOS 7 DIAS' $WHEA
+        Add-ReportSection 'ESTADO DOS DISCOS FISICOS' $PhysicalDisks
+
+        Write-Host ''
+        Write-Host ("Windows : {0} | Build {1}" -f $OS.Caption, $OS.BuildNumber)
+        Write-Host ("CPU     : {0}" -f $CPU.Name)
+        Write-Host ("RAM     : {0} GB total | {1} GB livre" -f $Summary.RAM_Total_GB, $Summary.RAM_Free_GB)
+        foreach ($ItemGPU in $GPU) {
+            Write-Host ("GPU     : {0} | Driver {1}" -f $ItemGPU.Name, $ItemGPU.DriverVersion)
+        }
+        foreach ($Disk in $Disks) {
+            $DiskColor = 'Gray'
+            if ($Disk.Free_Percent -lt 15) { $DiskColor = 'Yellow' }
+            Write-Host ("Disco   : {0} | {1}% livre ({2} GB)" -f $Disk.DeviceID, $Disk.Free_Percent, $Disk.Free_GB) -ForegroundColor $DiskColor
+            if ($Disk.Free_Percent -lt 15) {
+                Write-Log ("Pouco espaco livre em {0}: {1}%" -f $Disk.DeviceID, $Disk.Free_Percent) 'WARN'
+            }
+        }
+        if ($WHEA.Count -gt 0) {
+            Write-Log ("Encontrados {0} eventos WHEA nos ultimos 7 dias." -f $WHEA.Count) 'WARN'
+        }
+
+        Write-Host ''
+        Write-Host ("Relatorio: {0}" -f $ReportFile) -ForegroundColor Green
+        Write-Log 'Diagnostico concluido.' 'SUCCESS'
+        return $true
+    }
+    catch {
+        Write-Log ("Erro no diagnostico: {0}" -f $_.Exception.Message) 'ERROR'
+        Write-Host ("Erro no diagnostico: {0}" -f $_.Exception.Message) -ForegroundColor Red
+        return $false
+    }
+}
+
+function Invoke-Apply {
+    Show-Header
+    Write-Host 'AJUSTES GAMING REVERSIVEIS' -ForegroundColor Cyan
+    Write-Host 'Estas alteracoes afetam apenas o utilizador atual (HKCU).'
+    Write-Host 'Nao alteram drivers, servicos, BIOS, overclock ou configuracoes globais.'
+    Write-Host ''
+    Write-Host 'Ajustes: desativar captura Game DVR e manter Game Mode automatico.'
+    Write-Host 'O resultado depende do hardware, Windows e jogos; nao ha garantia de FPS.'
+    Write-Host ''
+
+    if ($IsSystem) {
+        Write-Log 'Apply bloqueado: execute na sessao normal do utilizador, nao como SYSTEM.' 'ERROR'
+        return $false
+    }
+    if (Test-Path -LiteralPath $BackupFile) {
+        Write-Log ("Backup existente. Nao sera substituido: {0}" -f $BackupFile) 'WARN'
+        Write-Host 'Ja existe um backup. Restaure-o antes de criar outro.' -ForegroundColor Yellow
+        return $false
+    }
+
+    $Confirm = Read-Host 'Aplicar os ajustes? (S/N)'
+    if ($Confirm -notmatch '^(S|SIM)$') {
+        Write-Log 'Aplicacao cancelada pelo utilizador.' 'WARN'
+        return $true
+    }
+
+    $Settings = @(
+        [pscustomobject]@{Path='HKCU:\System\GameConfigStore';Name='GameDVR_Enabled';Value=0},
+        [pscustomobject]@{Path='HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR';Name='AppCaptureEnabled';Value=0},
+        [pscustomobject]@{Path='HKCU:\Software\Microsoft\GameBar';Name='AllowAutoGameMode';Value=1},
+        [pscustomobject]@{Path='HKCU:\Software\Microsoft\GameBar';Name='AutoGameModeEnabled';Value=1}
+    )
+
+    $Snapshot = @()
+    foreach ($Setting in $Settings) {
+        $Snapshot += Get-RegSnapshot -Path $Setting.Path -Name $Setting.Name
+    }
+
+    try {
+        $Snapshot | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $BackupFile -Encoding UTF8
+        foreach ($Setting in $Settings) {
+            Set-Dword -Path $Setting.Path -Name $Setting.Name -Value $Setting.Value
+            Write-Log ("Aplicado: {0}\{1} = {2}" -f $Setting.Path, $Setting.Name, $Setting.Value) 'SUCCESS'
+        }
+        Write-Host ("Backup criado: {0}" -f $BackupFile) -ForegroundColor Green
+        Write-Log 'Ajustes gaming aplicados.' 'SUCCESS'
+        return $true
+    }
+    catch {
+        Write-Log ("Falha ao aplicar ajustes: {0}" -f $_.Exception.Message) 'ERROR'
+        Write-Host 'Falha ao aplicar. A tentar repor os valores anteriores...' -ForegroundColor Yellow
+        foreach ($Item in $Snapshot) {
+            try { Restore-RegSnapshot -Item $Item }
+            catch { Write-Log ("Falha na reposicao de {0}\{1}: {2}" -f $Item.Path, $Item.Name, $_.Exception.Message) 'ERROR' }
+        }
+        return $false
+    }
+}
+
+function Invoke-Restore {
+    Show-Header
+    Write-Host 'RESTAURAR CONFIGURACOES ORIGINAIS' -ForegroundColor Cyan
+    if ($IsSystem) {
+        Write-Log 'Restore bloqueado: execute na sessao normal do utilizador, nao como SYSTEM.' 'ERROR'
+        return $false
+    }
+    if (-not (Test-Path -LiteralPath $BackupFile)) {
+        Write-Host 'Nao foi encontrado backup para este utilizador.' -ForegroundColor Yellow
+        Write-Log 'Backup nao encontrado.' 'WARN'
+        return $false
+    }
+
+    $Confirm = Read-Host 'Restaurar os valores anteriores? (S/N)'
+    if ($Confirm -notmatch '^(S|SIM)$') {
+        Write-Log 'Restauro cancelado.' 'WARN'
+        return $true
+    }
+
+    try {
+        $Snapshot = @(Get-Content -LiteralPath $BackupFile -Raw | ConvertFrom-Json)
+        foreach ($Item in $Snapshot) {
+            Restore-RegSnapshot -Item $Item
+            Write-Log ("Restaurado: {0}\{1}" -f $Item.Path, $Item.Name) 'SUCCESS'
+        }
+        $ArchivedBackup = Join-Path $BackupDir ("GamingSettings_Restored_{0}.json" -f $TimeStamp)
+        Move-Item -LiteralPath $BackupFile -Destination $ArchivedBackup -Force
+        Write-Host 'Configuracoes originais restauradas.' -ForegroundColor Green
+        Write-Log ("Backup arquivado em {0}" -f $ArchivedBackup) 'SUCCESS'
+        return $true
+    }
+    catch {
+        Write-Log ("Erro no restauro: {0}" -f $_.Exception.Message) 'ERROR'
+        Write-Host ("Erro no restauro: {0}" -f $_.Exception.Message) -ForegroundColor Red
+        return $false
+    }
+}
+
+
+function Invoke-WorkOptimization {
+    Show-Header
+    Write-Host 'OTIMIZACAO PARA TRABALHO / PRODUTIVIDADE' -ForegroundColor Cyan
+    Write-Host 'Ajustes moderados, reversiveis e limitados ao perfil do utilizador atual.'
+    Write-Host ''
+    Write-Host '1. Reduzir algumas animacoes da interface do Windows.'
+    Write-Host '2. Reduzir o atraso de abertura dos menus.'
+    Write-Host '3. Limpar ficheiros temporarios antigos do perfil atual (mais de 14 dias).'
+    Write-Host ''
+    Write-Host 'Nao desativa servicos, Windows Update, antivirus, aplicacoes de arranque ou processos.'
+    Write-Host 'Ficheiros em utilizacao ou sem permissao serao ignorados.'
+    Write-Host 'A limpeza de temporarios e irreversivel; nao inclui Downloads, documentos ou browser.'
+    Write-Host ''
+
+    if ($IsSystem) {
+        Write-Log 'Otimizacao Work bloqueada: execute na sessao normal do utilizador, nao como SYSTEM.' 'ERROR'
+        return $false
+    }
+    if (Test-Path -LiteralPath $WorkBackupFile) {
+        Write-Log ("Backup Work ja existe e nao sera substituido: {0}" -f $WorkBackupFile) 'WARN'
+        Write-Host 'Ja existe um backup de produtividade. Utilize a opcao 7 para restaurar antes de aplicar novamente.' -ForegroundColor Yellow
+        return $false
+    }
+
+    $Confirm = Read-Host 'Pretende aplicar os ajustes e limpar temporarios com mais de 14 dias? (S/N)'
+    if ($Confirm -notmatch '^(S|SIM)$') {
+        Write-Log 'Otimizacao Work cancelada pelo utilizador.' 'WARN'
+        return $true
+    }
+
+    $Settings = @(
+        [pscustomobject]@{Path='HKCU:\Control Panel\Desktop';Name='MenuShowDelay';Value='100';Kind='String'},
+        [pscustomobject]@{Path='HKCU:\Control Panel\Desktop\WindowMetrics';Name='MinAnimate';Value='0';Kind='String'},
+        [pscustomobject]@{Path='HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced';Name='TaskbarAnimations';Value=0;Kind='DWord'}
+    )
+
+    $Snapshot = @()
+    foreach ($Setting in $Settings) {
+        $Snapshot += Get-RegSnapshot -Path $Setting.Path -Name $Setting.Name
+    }
+
+    try {
+        $Snapshot | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $WorkBackupFile -Encoding UTF8
+
+        foreach ($Setting in $Settings) {
+            if ($Setting.Kind -eq 'DWord') {
+                Set-Dword -Path $Setting.Path -Name $Setting.Name -Value ([int]$Setting.Value)
+            }
+            else {
+                if (-not (Test-Path -LiteralPath $Setting.Path)) {
+                    New-Item -Path $Setting.Path -Force | Out-Null
+                }
+                New-ItemProperty -LiteralPath $Setting.Path -Name $Setting.Name -PropertyType String -Value ([string]$Setting.Value) -Force | Out-Null
+            }
+            Write-Log ("Ajuste Work aplicado: {0}\{1}" -f $Setting.Path, $Setting.Name) 'SUCCESS'
+        }
+
+        $TempRoot = Join-Path $env:LOCALAPPDATA 'Temp'
+        $Cutoff = (Get-Date).AddDays(-14)
+        $DeletedCount = 0
+        $SkippedCount = 0
+        $FreedBytes = [int64]0
+
+        if (Test-Path -LiteralPath $TempRoot) {
+            $OldFiles = @(Get-ChildItem -LiteralPath $TempRoot -File -Recurse -Force -ErrorAction SilentlyContinue |
+                Where-Object { $_.LastWriteTime -lt $Cutoff })
+
+            foreach ($File in $OldFiles) {
+                try {
+                    $Length = [int64]$File.Length
+                    Remove-Item -LiteralPath $File.FullName -Force -ErrorAction Stop
+                    $DeletedCount++
+                    $FreedBytes += $Length
+                }
+                catch {
+                    $SkippedCount++
+                }
+            }
+        }
+
+        $FreedMB = [math]::Round($FreedBytes / 1MB, 2)
+        Write-Log ("Limpeza Temp concluida. Removidos={0}; Ignorados={1}; Espaco libertado aprox.={2} MB" -f $DeletedCount, $SkippedCount, $FreedMB) 'SUCCESS'
+        Write-Host ''
+        Write-Host ("Ficheiros temporarios removidos: {0}" -f $DeletedCount)
+        Write-Host ("Ficheiros ignorados/em uso: {0}" -f $SkippedCount)
+        Write-Host ("Espaco libertado aproximado: {0} MB" -f $FreedMB) -ForegroundColor Green
+        Write-Host ("Backup das definicoes: {0}" -f $WorkBackupFile) -ForegroundColor Gray
+        Write-Host ''
+        Write-Host 'Algumas alteracoes visuais podem exigir terminar e voltar a iniciar sessao.' -ForegroundColor Yellow
+        Write-Log 'Otimizacao Work concluida.' 'SUCCESS'
+        return $true
+    }
+    catch {
+        Write-Log ("Erro na otimizacao Work: {0}" -f $_.Exception.Message) 'ERROR'
+        Write-Host ("Erro: {0}" -f $_.Exception.Message) -ForegroundColor Red
+        foreach ($Item in $Snapshot) {
+            try { Restore-RegSnapshot -Item $Item }
+            catch { Write-Log ("Falha ao repor {0}\{1}: {2}" -f $Item.Path, $Item.Name, $_.Exception.Message) 'ERROR' }
+        }
+        return $false
+    }
+}
+
+function Invoke-RestoreWork {
+    Show-Header
+    Write-Host 'RESTAURAR AJUSTES DE PRODUTIVIDADE' -ForegroundColor Cyan
+    if ($IsSystem) {
+        Write-Log 'RestoreWork bloqueado: execute na sessao normal do utilizador, nao como SYSTEM.' 'ERROR'
+        return $false
+    }
+    if (-not (Test-Path -LiteralPath $WorkBackupFile)) {
+        Write-Host 'Nao foi encontrado backup de produtividade para este utilizador.' -ForegroundColor Yellow
+        Write-Log 'Backup Work nao encontrado.' 'WARN'
+        return $false
+    }
+
+    $Confirm = Read-Host 'Restaurar as definicoes anteriores? (S/N)'
+    if ($Confirm -notmatch '^(S|SIM)$') {
+        Write-Log 'Restauro Work cancelado.' 'WARN'
+        return $true
+    }
+
+    try {
+        $Snapshot = @(Get-Content -LiteralPath $WorkBackupFile -Raw | ConvertFrom-Json)
+        foreach ($Item in $Snapshot) {
+            Restore-RegSnapshot -Item $Item
+            Write-Log ("Definicao restaurada: {0}\{1}" -f $Item.Path, $Item.Name) 'SUCCESS'
+        }
+        $ArchivedBackup = Join-Path $BackupDir ("WorkSettings_Restored_{0}.json" -f $TimeStamp)
+        Move-Item -LiteralPath $WorkBackupFile -Destination $ArchivedBackup -Force
+        Write-Host 'Definicoes anteriores restauradas.' -ForegroundColor Green
+        Write-Host 'Nota: ficheiros temporarios eliminados nao podem ser recuperados por esta opcao.' -ForegroundColor Yellow
+        Write-Log ("Backup Work arquivado: {0}" -f $ArchivedBackup) 'SUCCESS'
+        return $true
+    }
+    catch {
+        Write-Log ("Erro no restauro Work: {0}" -f $_.Exception.Message) 'ERROR'
+        Write-Host ("Erro no restauro: {0}" -f $_.Exception.Message) -ForegroundColor Red
+        return $false
+    }
+}
+
+function Show-Menu {
+    do {
+        Show-Header
+        Write-Host ' [1] Diagnostico completo'
+        Write-Host ' [2] Aplicar ajustes gaming'
+        Write-Host ' [3] Restaurar configuracoes originais'
+        Write-Host ' [4] Abrir pasta de logs/relatorios'
+        Write-Host ' [5] Abrir pasta de backups'
+        Write-Host ' [6] Otimizacao para trabalho / produtividade'
+        Write-Host ' [7] Restaurar ajustes de produtividade'
+        Write-Host ' [0] Sair'
+        Write-Host ''
+        Write-Host ("Utilizador: {0}" -f $Identity.Name) -ForegroundColor Gray
+        Write-Host ("Logs: {0}" -f $LogDir) -ForegroundColor Gray
+        Write-Host ''
+
+        $Choice = Read-Host 'Escolha uma opcao'
+        switch ($Choice) {
+            '1' { [void](Invoke-Audit); Wait-ForUser }
+            '2' { [void](Invoke-Apply); Wait-ForUser }
+            '3' { [void](Invoke-Restore); Wait-ForUser }
+            '4' { Start-Process explorer.exe -ArgumentList ('"{0}"' -f $LogDir); Wait-ForUser }
+            '5' { Start-Process explorer.exe -ArgumentList ('"{0}"' -f $BackupDir); Wait-ForUser }
+            '6' { [void](Invoke-WorkOptimization); Wait-ForUser }
+            '7' { [void](Invoke-RestoreWork); Wait-ForUser }
+            '0' { Write-Host 'A sair do BW Performance Toolkit.' -ForegroundColor Cyan }
+            default { Write-Host 'Opcao invalida.' -ForegroundColor Yellow; Start-Sleep -Seconds 1 }
+        }
+    } while ($Choice -ne '0')
+}
+
+try {
+    Write-Log ("Toolkit iniciado. Mode={0}" -f $Mode)
+    if ($Mode -eq 'Menu') {
+        Show-Menu
+        exit 0
+    }
+    elseif ($Mode -eq 'Audit') {
+        $Result = Invoke-Audit
+    }
+    elseif ($Mode -eq 'Apply') {
+        $Result = Invoke-Apply
+    }
+    elseif ($Mode -eq 'Restore') {
+        $Result = Invoke-Restore
+    }
+    elseif ($Mode -eq 'Work') {
+        $Result = Invoke-WorkOptimization
+    }
+    elseif ($Mode -eq 'RestoreWork') {
+        $Result = Invoke-RestoreWork
+    }
+
+    if (-not $NoPause) { Wait-ForUser }
+    if ($Result) { exit 0 } else { exit 1 }
+}
+catch {
+    Write-Log ("Erro nao tratado: {0}" -f $_.Exception.Message) 'ERROR'
+    Write-Host ("Erro nao tratado: {0}" -f $_.Exception.Message) -ForegroundColor Red
+    if (-not $NoPause) { Wait-ForUser }
+    exit 1
+}
