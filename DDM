@@ -1,0 +1,333 @@
+# =====================================================================
+# REPARADOR DELL DISPLAY MANAGER 2 (.NET 6)
+# =====================================================================
+
+$ErrorActionPreference = "Continue"
+
+function Section {
+    param([string]$Text)
+
+    Write-Host ""
+    Write-Host "===================================================" -ForegroundColor Cyan
+    Write-Host $Text -ForegroundColor Cyan
+    Write-Host "===================================================" -ForegroundColor Cyan
+}
+
+Section "VALIDANDO ADMINISTRADOR"
+
+$currentUser = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = New-Object Security.Principal.WindowsPrincipal($currentUser)
+
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+
+    Write-Host "Execute este script como Administrador." -ForegroundColor Red
+    Pause
+    exit
+
+}
+
+# =====================================================================
+# CORREÇÃO PATH E DOTNET_ROOT
+# =====================================================================
+
+Section "CORRIGINDO PATH"
+
+$DotnetFolder = "C:\Program Files\dotnet"
+
+$MachinePath = [Environment]::GetEnvironmentVariable(
+    "Path",
+    "Machine"
+)
+
+if ($MachinePath -notlike "*$DotnetFolder*") {
+
+    [Environment]::SetEnvironmentVariable(
+        "Path",
+        "$MachinePath;$DotnetFolder",
+        "Machine"
+    )
+
+    Write-Host "PATH atualizado." -ForegroundColor Green
+
+}
+else {
+
+    Write-Host "PATH OK." -ForegroundColor Green
+
+}
+
+[Environment]::SetEnvironmentVariable(
+    "DOTNET_ROOT",
+    $DotnetFolder,
+    "Machine"
+)
+
+[Environment]::SetEnvironmentVariable(
+    "DOTNET_ROOT(x86)",
+    "C:\Program Files (x86)\dotnet",
+    "Machine"
+)
+
+Write-Host "DOTNET_ROOT configurado." -ForegroundColor Green
+
+# =====================================================================
+# VALIDAÇÃO HOST
+# =====================================================================
+
+Section "VALIDANDO HOST"
+
+if (Test-Path "C:\Program Files\dotnet\host\fxr") {
+
+    Write-Host "Host FXR encontrado." -ForegroundColor Green
+
+}
+else {
+
+    Write-Host "Host FXR não encontrado." -ForegroundColor Red
+
+}
+
+# =====================================================================
+# DOWNLOAD RUNTIMES
+# =====================================================================
+
+$tempFolder = "$env:TEMP\DDMRepair"
+
+New-Item `
+    -ItemType Directory `
+    -Force `
+    -Path $tempFolder | Out-Null
+
+$NetRuntimeUrl =
+"https://builds.dotnet.microsoft.com/dotnet/Runtime/6.0.36/dotnet-runtime-6.0.36-win-x64.exe"
+
+$DesktopRuntimeUrl =
+"https://builds.dotnet.microsoft.com/dotnet/WindowsDesktop/6.0.36/windowsdesktop-runtime-6.0.36-win-x64.exe"
+
+$NetRuntimeFile =
+Join-Path $tempFolder "dotnet-runtime-6.0.36-win-x64.exe"
+
+$DesktopRuntimeFile =
+Join-Path $tempFolder "windowsdesktop-runtime-6.0.36-win-x64.exe"
+
+Section "BAIXANDO .NET RUNTIME"
+
+try {
+
+    Invoke-WebRequest `
+        -Uri $NetRuntimeUrl `
+        -OutFile $NetRuntimeFile
+
+    Write-Host "Runtime baixado." -ForegroundColor Green
+
+}
+catch {
+
+    Write-Host "Falha download Runtime." -ForegroundColor Red
+
+}
+
+Section "BAIXANDO WINDOWS DESKTOP RUNTIME"
+
+try {
+
+    Invoke-WebRequest `
+        -Uri $DesktopRuntimeUrl `
+        -OutFile $DesktopRuntimeFile
+
+    Write-Host "Desktop Runtime baixado." -ForegroundColor Green
+
+}
+catch {
+
+    Write-Host "Falha download Desktop Runtime." -ForegroundColor Red
+
+}
+
+# =====================================================================
+# INSTALAÇÃO
+# =====================================================================
+
+Section "INSTALANDO .NET RUNTIME"
+
+if (Test-Path $NetRuntimeFile) {
+
+    Start-Process `
+        -FilePath $NetRuntimeFile `
+        -ArgumentList "/repair /quiet /norestart" `
+        -Wait
+
+}
+
+Section "INSTALANDO WINDOWS DESKTOP RUNTIME"
+
+if (Test-Path $DesktopRuntimeFile) {
+
+    Start-Process `
+        -FilePath $DesktopRuntimeFile `
+        -ArgumentList "/repair /quiet /norestart" `
+        -Wait
+
+}
+
+Start-Sleep -Seconds 10
+
+# =====================================================================
+# VALIDAÇÃO
+# =====================================================================
+
+Section "VALIDANDO RUNTIMES"
+
+$DotnetExe = "C:\Program Files\dotnet\dotnet.exe"
+
+if (Test-Path $DotnetExe) {
+
+    try {
+
+        $Runtimes = & $DotnetExe --list-runtimes
+
+        $Runtimes
+
+    }
+    catch {
+
+        Write-Host "Erro executando dotnet." `
+            -ForegroundColor Red
+
+    }
+
+}
+else {
+
+    Write-Host "dotnet.exe não encontrado." `
+        -ForegroundColor Red
+
+}
+
+# =====================================================================
+# PROCURAR DDM
+# =====================================================================
+
+Section "PROCURANDO DDM"
+
+$Report = @()
+
+$DDMs = Get-ChildItem `
+    "C:\" `
+    -Filter DDM.exe `
+    -Recurse `
+    -ErrorAction SilentlyContinue
+
+foreach ($DDM in $DDMs) {
+
+    $Report += ""
+    $Report += "DDM ENCONTRADO:"
+    $Report += $DDM.FullName
+
+    Write-Host ""
+    Write-Host $DDM.FullName `
+        -ForegroundColor Green
+
+    $Folder = $DDM.Directory.FullName
+
+    $RuntimeConfig =
+        Get-ChildItem `
+        $Folder `
+        -Filter *.runtimeconfig.json `
+        -ErrorAction SilentlyContinue
+
+    if ($RuntimeConfig) {
+
+        $Report += ""
+        $Report += "RUNTIMECONFIG:"
+        $Report += $RuntimeConfig.FullName
+
+        try {
+
+            $Json =
+                Get-Content `
+                $RuntimeConfig.FullName `
+                -Raw
+
+            $Report += ""
+            $Report += "CONTEUDO:"
+            $Report += $Json
+
+        }
+        catch {
+
+            $Report += "ERRO AO LER JSON"
+
+        }
+
+    }
+    else {
+
+        $Report += "RUNTIMECONFIG NÃO ENCONTRADO"
+
+    }
+
+}
+
+# =====================================================================
+# TESTE DDM DELL
+# =====================================================================
+
+Section "TESTANDO DELL DISPLAY MANAGER"
+
+$DellDDM =
+"C:\Program Files\Dell\Dell Display Manager 2\DDM.exe"
+
+if (Test-Path $DellDDM) {
+
+    try {
+
+        Start-Process `
+            -FilePath $DellDDM
+
+        Write-Host "DDM iniciado." `
+            -ForegroundColor Green
+
+    }
+    catch {
+
+        Write-Host "Falha ao iniciar DDM." `
+            -ForegroundColor Red
+
+    }
+
+}
+else {
+
+    Write-Host "DDM não localizado." `
+        -ForegroundColor Yellow
+
+}
+
+# =====================================================================
+# RELATÓRIO
+# =====================================================================
+
+Section "GERANDO RELATÓRIO"
+
+$ReportFile =
+"$env:USERPROFILE\Desktop\DDM_Diagnostico.txt"
+
+$Report |
+Out-File `
+    $ReportFile `
+    -Encoding UTF8
+
+Write-Host ""
+Write-Host "Relatório salvo em:" `
+    -ForegroundColor Green
+
+Write-Host $ReportFile `
+    -ForegroundColor Green
+
+Section "FINALIZADO"
+
+Write-Host "Reinicie o Windows após executar o script." `
+    -ForegroundColor Yellow
+
+Pause
